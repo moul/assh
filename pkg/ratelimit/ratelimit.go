@@ -26,6 +26,10 @@ func NewReader(r io.Reader, l *rate.Limiter) io.Reader {
 }
 
 func (r *reader) Read(buf []byte) (int, error) {
+	// a single reservation cannot exceed the burst
+	if burst := r.limiter.Burst(); burst > 0 && len(buf) > burst {
+		buf = buf[:burst]
+	}
 	n, err := r.r.Read(buf)
 	if n <= 0 {
 		return n, err
@@ -58,18 +62,30 @@ func NewWriter(w io.Writer, l *rate.Limiter) io.Writer {
 }
 
 func (w *writer) Write(buf []byte) (int, error) {
-	n, err := w.w.Write(buf)
-	if n <= 0 {
-		return n, err
-	}
+	total := 0
+	for len(buf) > 0 {
+		// a single reservation cannot exceed the burst
+		chunk := buf
+		if burst := w.limiter.Burst(); burst > 0 && len(chunk) > burst {
+			chunk = chunk[:burst]
+		}
 
-	now := time.Now()
-	rv := w.limiter.ReserveN(now, n)
-	if !rv.OK() {
-		return 0, fmt.Errorf("exceeds limiter's burst")
+		n, err := w.w.Write(chunk)
+		if n <= 0 {
+			return total, err
+		}
+		total += n
+		if err != nil {
+			return total, err
+		}
+
+		now := time.Now()
+		rv := w.limiter.ReserveN(now, n)
+		if !rv.OK() {
+			return total, fmt.Errorf("exceeds limiter's burst")
+		}
+		time.Sleep(rv.DelayFrom(now))
+		buf = buf[n:]
 	}
-	delay := rv.DelayFrom(now)
-	// fmt.Printf("Write %d bytes, delay %d\n", n, delay)
-	time.Sleep(delay)
-	return n, err
+	return total, nil
 }
